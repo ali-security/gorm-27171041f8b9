@@ -1,24 +1,80 @@
 name: tests
 
 on:
-  push:
-    branches-ignore:
-      - 'gh-pages'
-  pull_request:
-    branches-ignore:
-      - 'gh-pages'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'go test -run regexp; empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+# Check out into a directory named `gorm` (as upstream's own CI does via the
+# repo name): logger/slog_test.go asserts on "gorm/logger/slog_test.go" in the
+# caller frames, which the fork's repository name would otherwise break.
+defaults:
+  run:
+    working-directory: gorm
+
 jobs:
+  # Sealed build: produces the gorm.io/gorm module zip exactly as the Go
+  # module proxy serves it (golang.org/x/mod/zip CreateFromDir).
+  build:
+    name: module zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Check out code into the Go module directory
+      uses: actions/checkout@v4
+      with:
+        path: gorm
+
+    - name: Set up Go 1.x
+      uses: actions/setup-go@v5
+      with:
+        go-version: stable
+
+    - name: Build
+      run: go build -v ./...
+
+    - name: Build zip helper
+      run: |
+        set -eux
+        HELPER="$RUNNER_TEMP/helper"
+        mkdir -p "$HELPER"
+        cp "$GITHUB_WORKSPACE/gorm/.github/create_mod.go" "$HELPER/"
+        cd "$HELPER"
+        go mod init example.com/mod
+        go get golang.org/x/mod@v0.24.0
+        go build -o "$RUNNER_TEMP/create_mod" .
+
+    # Only the files this sealed build added are removed; upstream's own
+    # .github files are part of the published module zip.
+    - name: Create module zip
+      run: |
+        set -eux
+        rm -f .github/create_mod.go .github/seal-test-summary.sh
+        mkdir -p "$RUNNER_TEMP/out"
+        "$RUNNER_TEMP/create_mod" gorm.io/gorm v1.31.2 "$GITHUB_WORKSPACE/gorm" "$RUNNER_TEMP/out/v1.31.2.zip"
+        unzip -l "$RUNNER_TEMP/out/v1.31.2.zip" | tail -3
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: module-zip
+        path: ${{ runner.temp }}/out/v1.31.2.zip
+        if-no-files-found: error
+
   # Label of the container job
   sqlite:
     strategy:
+      fail-fast: false
       matrix:
         go: ['stable', 'oldstable']
-        platform: [ubuntu-latest] # can not run in windows OS
+        platform: [ubuntu-latest, windows-latest] # windows leg added for sealed build OS coverage
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     steps:
     - name: Set up Go 1.x
@@ -28,23 +84,35 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=sqlite ./tests/tests_all.sh
+      shell: bash
+      run: |
+        set -o pipefail
+        GITHUB_ACTION=true GORM_DIALECT=sqlite GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"
 
   mysql:
     strategy:
+      fail-fast: false
       matrix:
         dbversion: ['mysql:9', 'mysql:8', 'mysql:5.7']
         go: ['stable', 'oldstable']
         platform: [ubuntu-latest]
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     services:
       mysql:
@@ -71,23 +139,35 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh
+      shell: bash
+      run: |
+        set -o pipefail
+        GITHUB_ACTION=true GORM_DIALECT=mysql GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"
 
   mariadb:
     strategy:
+      fail-fast: false
       matrix:
         dbversion: [ 'mariadb:latest' ]
         go: ['stable', 'oldstable']
         platform: [ ubuntu-latest ]
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     services:
       mysql:
@@ -114,23 +194,35 @@ jobs:
 
       - name: Check out code into the Go module directory
         uses: actions/checkout@v4
+        with:
+          path: gorm
 
       - name: go mod package cache
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
       - name: Tests
-        run: GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          GITHUB_ACTION=true GORM_DIALECT=mysql GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"
 
   postgres:
     strategy:
+      fail-fast: false
       matrix:
         dbversion: ['postgres:latest', 'postgres:15', 'postgres:14', 'postgres:13']
         go: ['stable', 'oldstable']
         platform: [ubuntu-latest] # can not run in macOS and Windows
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     services:
       postgres:
@@ -157,22 +249,34 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=postgres GORM_DSN="user=gorm password=gorm dbname=gorm host=localhost port=9920 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh
+      shell: bash
+      run: |
+        set -o pipefail
+        GITHUB_ACTION=true GORM_DIALECT=postgres GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" GORM_DSN="user=gorm password=gorm dbname=gorm host=localhost port=9920 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"
 
   sqlserver:
     strategy:
+      fail-fast: false
       matrix:
         go: ['stable', 'oldstable']
         platform: [ubuntu-latest] # can not run test in macOS and windows
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     services:
       mssql:
@@ -198,23 +302,35 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=sqlserver GORM_DSN="sqlserver://sa:LoremIpsum86@localhost:9930?database=master" ./tests/tests_all.sh
+      shell: bash
+      run: |
+        set -o pipefail
+        GITHUB_ACTION=true GORM_DIALECT=sqlserver GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" GORM_DSN="sqlserver://sa:LoremIpsum86@localhost:9930?database=master" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"
 
   tidb:
     strategy:
+      fail-fast: false
       matrix:
         dbversion: [ 'v6.5.0' ]
         go: ['stable', 'oldstable']
         platform: [ ubuntu-latest ]
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     steps:
       - name: Setup TiDB
@@ -230,24 +346,36 @@ jobs:
 
       - name: Check out code into the Go module directory
         uses: actions/checkout@v4
+        with:
+          path: gorm
 
 
       - name: go mod package cache
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
       - name: Tests
-        run: GITHUB_ACTION=true GORM_DIALECT=tidb GORM_DSN="root:@tcp(localhost:9940)/test?charset=utf8&parseTime=True&loc=Local" ./tests/tests_all.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          GITHUB_ACTION=true GORM_DIALECT=tidb GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" GORM_DSN="root:@tcp(localhost:9940)/test?charset=utf8&parseTime=True&loc=Local" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"
 
   gaussdb:
     strategy:
+      fail-fast: false
       matrix:
         dbversion: ['opengauss/opengauss:7.0.0-RC1.B023']
         go: ['stable', 'oldstable']
         platform: [ubuntu-latest] # can not run in macOS and Windows
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
 
     services:
       gaussdb:
@@ -267,6 +395,8 @@ jobs:
 
       - name: Check out code into the Go module directory
         uses: actions/checkout@v4
+        with:
+          path: gorm
 
       - name: Waiting for GaussDB to be ready
         run: |
@@ -304,7 +434,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
       - name: Tests
-        run: GITHUB_ACTION=true GORM_DIALECT=gaussdb GORM_DSN="user=gaussdb password=Gaussdb@123 dbname=gorm host=localhost port=9950 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          GITHUB_ACTION=true GORM_DIALECT=gaussdb GORM_VERBOSE=1 GORM_TEST_RUN="${{ inputs.test-filter }}" GORM_DSN="user=gaussdb password=Gaussdb@123 dbname=gorm host=localhost port=9950 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh 2>&1 | tee "${RUNNER_TEMP//\\//}/gorm-test.log"
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: bash .github/seal-test-summary.sh "${RUNNER_TEMP//\\//}/gorm-test.log"

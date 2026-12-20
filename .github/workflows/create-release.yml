@@ -1,9 +1,7 @@
 name: Create Release
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,6 +11,7 @@ jobs:
   create_release:
     name: Create Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code

@@ -1,7 +1,6 @@
 name: "Close Missing Playground issues"
 on:
-  schedule:
-  - cron: "*/10 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,6 +11,7 @@ jobs:
       issues: write  # for actions/stale to close stale issues
       pull-requests: write  # for actions/stale to close stale PRs
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       ACTIONS_STEP_DEBUG: true
     steps:

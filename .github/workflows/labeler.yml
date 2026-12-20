@@ -1,13 +1,11 @@
 name: "Issue Labeler"
 on:
-  issues:
-    types: [opened, edited, reopened]
-  pull_request:
-    types: [opened, edited, reopened]
+  workflow_dispatch:
 
 jobs:
   triage:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     name: Label issues and pull requests
     steps:
       - name: check out
